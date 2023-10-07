@@ -61,9 +61,9 @@ pub fn matmul<'a>(w: &CpuTensor<'a>, x: &CpuTensor<'a>) -> Result<CpuTensor<'a>>
     require_tensor_matmul_2d_shapes(w, x)?;
     require_tensor_contiguous(w)?;
 
-    if x.is_contiguous() && x.shape().len() == 1 {
-        return matmul_specialized_2d_1d(w, x);
-    }
+    // if x.is_contiguous() && x.shape().len() == 1 {
+    //   return matmul_specialized_2d_1d(w, x);
+    // }
 
     if x.shape().len() == 1 {
         let mut out = CpuTensor::zeros(vec![w.shape()[0]])?;
@@ -165,7 +165,7 @@ pub fn softmax_inplace<'a>(mut t: CpuTensor<'a>, axis: usize) -> Result<CpuTenso
     }
 
     for row in 0..t.shape()[0] {
-        let max = t.iter_axis(&[row, 0], 1)?.fold(f32::NAN, |a, b| a.max(*b));
+        let max = t.iter_axis(&[row, 0], 1)?.fold(f32::NAN, |a, b| a.max(b));
         let sum = t.iter_axis_mut(vec![row, 0], 1)?.fold(0.0, |mut acc, val| {
             *val = (*val - max).exp();
             acc += *val;
@@ -374,7 +374,7 @@ mod tests {
         // 1*1 + 2*2 + 3*3 = 1 + 4 + 9
         // 1*4 + 2*5 + 3*6 = 4 + 10 + 18
         let out = matmul(&w, &b)?;
-        assert_eq!(out.iter().cloned().collect::<Vec<_>>(), &[14.0, 32.0]);
+        assert_eq!(out.iter().collect::<Vec<_>>(), &[14.0, 32.0]);
 
         // 1, 2, 3
         // 4, 5, 6
@@ -391,7 +391,7 @@ mod tests {
         )?;
         let out = matmul(&w, &b)?;
         assert_eq!(
-            out.iter().cloned().collect::<Vec<_>>(),
+            out.iter().collect::<Vec<_>>(),
             &[38.0, 44.0, 50.0, 56.0, 83.0, 98.0, 113.0, 128.0]
         );
         assert_eq!(out.shape(), vec![2, 4]);
@@ -409,10 +409,7 @@ mod tests {
 
         let o = batch_matmul(&w, &b)?;
         assert_eq!(o.shape(), vec![2, 2, 1]);
-        assert_eq!(
-            o.iter().cloned().collect::<Vec<_>>(),
-            vec![3.0, 12.0, 21.0, 30.0]
-        );
+        assert_eq!(o.iter().collect::<Vec<_>>(), vec![3.0, 12.0, 21.0, 30.0]);
         Ok(())
     }
 }

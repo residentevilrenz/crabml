@@ -1,15 +1,19 @@
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::error::Result;
+use crate::gguf::GGMLType;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::slice;
 
-use super::strider::TensorStrider;
+use crate::tensor::cpu::buf::CpuTensorBuf;
+use crate::tensor::strider::TensorStrider;
+
+use super::buf::CpuTensorBufIter;
 
 #[derive(Debug, Clone, Default)]
 pub struct CpuTensor<'a> {
-    buf: Cow<'a, [f32]>,
+    buf: CpuTensorBuf<'a>,
     strider: TensorStrider,
 }
 
@@ -19,7 +23,7 @@ pub struct CpuTensor<'a> {
 // change on the tensor is considered as a move operation, to reduce the need on
 // copying the owned buffer. Feel free to clone() the tensor.
 impl<'a> CpuTensor<'a> {
-    pub fn new(buf: impl Into<Cow<'a, [f32]>>, shape: Vec<usize>) -> Result<Self> {
+    pub fn new(buf: impl Into<CpuTensorBuf<'a>>, shape: Vec<usize>) -> Result<Self> {
         let buf = buf.into();
         if buf.len() != shape.iter().product() {
             return Err(Error {
@@ -39,36 +43,15 @@ impl<'a> CpuTensor<'a> {
         Self::new(buf, shape)
     }
 
-    pub fn from_raw_bytes(buf: &'a [u8], shape: Vec<usize>) -> Result<Self> {
-        let len = buf.len();
-        assert_eq!(
-            len % std::mem::size_of::<f32>(),
-            0,
-            "Length of slice must be multiple of f32 size"
-        );
-        let new_len = len / std::mem::size_of::<f32>();
-        let ptr = buf.as_ptr() as *const f32;
-        let f32_buf = unsafe { slice::from_raw_parts(ptr, new_len) };
-        Self::new(f32_buf, shape)
+    pub fn from_raw_bytes(buf: &'a [u8], typ: GGMLType, shape: Vec<usize>) -> Result<Self> {
+        let buf = CpuTensorBuf::from_raw_bytes(buf, typ)?;
+        Self::new(buf, shape)
     }
 
     pub fn at(&self, idx: &[usize]) -> Result<f32> {
-        self.strider.at(idx).map(|offset| self.buf[offset])
-    }
-
-    pub fn copy_from(&mut self, pos: &[usize], t: &CpuTensor<'a>) -> Result<()> {
-        if !self.is_owned() {
-            return Err((ErrorKind::TensorError, "not owned").into());
-        }
-        if !self.is_contiguous() {
-            return Err((ErrorKind::TensorError, "not contiguous").into());
-        }
-
-        let idx = self.strider.at(pos)?;
-        let buf = &mut self.buf.to_mut()[idx..];
-
-        buf.iter_mut().zip(t.iter()).for_each(|(a, b)| *a = *b);
-        Ok(())
+        self.strider
+            .at(idx)
+            .map(|offset| self.buf.at_unchecked(offset))
     }
 
     pub fn extend(&mut self, t: &CpuTensor<'a>) -> Result<()> {
@@ -90,7 +73,7 @@ impl<'a> CpuTensor<'a> {
                 .into());
         }
 
-        self.buf.to_mut().extend(t.iter());
+        self.buf.extend(t.iter());
         let new_shape = {
             let mut shape = self.shape().to_vec();
             shape[0] += 1;
@@ -134,30 +117,27 @@ impl<'a> CpuTensor<'a> {
         'b: 'a,
     {
         Self {
-            buf: Cow::Borrowed(self.buf.as_ref()),
+            buf: self.buf.as_ref(),
             strider: self.strider.clone(),
         }
     }
 
     pub fn at_unchecked(&self, idx: &[usize]) -> f32 {
         let offset = self.strider.at_unchecked(idx);
-        self.buf[offset]
+        self.buf.at_unchecked(offset)
     }
 
     pub fn is_owned(&self) -> bool {
-        match self.buf {
-            Cow::Owned(_) => true,
-            _ => false,
-        }
+        self.buf.is_owned()
     }
 
-    pub fn iter_axis(&'a self, pos: &[usize], axis: usize) -> Result<CpuTensorAxisIter<'a, f32>> {
+    pub fn iter_axis(&'a self, pos: &[usize], axis: usize) -> Result<CpuTensorBufIter> {
         // speculize the fast path on iterating a contiguous memory buf
         if self.strider.is_contiguous_on_axis(axis) {
             if axis == self.shape().len() - 1 && pos[axis] == 0 {
                 let start = self.strider.at(pos)?;
-                let buf = &self.buf[start..start + self.strider.shape()[axis]];
-                return Ok(CpuTensorAxisIter::Slice(buf.iter()));
+                let end = start + self.strider.shape()[axis];
+                return Ok(self.buf.iter_range(start, end, 1));
             }
         }
 
@@ -167,23 +147,23 @@ impl<'a> CpuTensor<'a> {
         // iterate the original buf, and repeat each element `repeats[axis]` times.
         // if this axis is repeated, the original buf of this axis is `repeats[axis]` times smaller than
         // the shape. e.g. shape = [2, 6], repeats = [1, 2], then the actual buf is [2, 3]
-        if let Some(repeats) = self.strider.repeats() {
-            let remains = (self.strider.shape()[axis] - pos[axis]) / repeats[axis] - 1;
-            let buf = &self.buf[start..start + remains * stride + 1];
-            if repeats[axis] == 1 {
-                return Ok(CpuTensorAxisIter::StepBy(buf.iter().step_by(stride)));
-            }
-            let iter = buf
-                .iter()
-                .step_by(stride)
-                .flat_map(move |n| std::iter::repeat(n).take(repeats[axis]));
-            return Ok(CpuTensorAxisIter::Boxed(Box::new(iter)));
+        let axis_repeats = self
+            .strider
+            .repeats()
+            .map(|repeats| repeats[axis])
+            .unwrap_or(1);
+        let remains = (self.strider.shape()[axis] - pos[axis]) / axis_repeats - 1;
+        let end = start + remains * stride + 1;
+        if axis_repeats == 1 {
+            let iter = self.buf.iter_range(start, end, stride);
+            return Ok(iter);
         }
-
-        // normal case: to iterate arbitary axis, just step by the stride
-        let remains = self.strider.shape()[axis] - pos[axis] - 1;
-        let buf = &self.buf[start..start + remains * stride + 1];
-        return Ok(CpuTensorAxisIter::StepBy(buf.iter().step_by(stride)));
+        let iter = self.buf.iter_range(start, end, stride);
+        let iter = iter.flat_map(move |n| std::iter::repeat(n).take(axis_repeats));
+        return Ok(CpuTensorBufIter::Boxed(
+            Box::new(iter),
+            2 + remains * axis_repeats,
+        ));
     }
 
     pub fn iter_axis_mut(
@@ -198,21 +178,13 @@ impl<'a> CpuTensor<'a> {
             return Err((ErrorKind::TensorError, "not contiguous").into());
         }
 
-        let buf = match self.buf {
-            Cow::Owned(ref mut buf) => buf,
-            _ => unreachable!(),
-        };
-
         // on a contiguous tensor, if we move one position according to the axis, the step length must equals the stride
-        let buf = &mut buf[self.strider.at(&pos)?..];
+        let start = self.strider.at(&pos)?;
+        let remains = self.strider.shape()[axis] - pos[axis] - 1;
         let stride = self.strider.strides()[axis];
-        let count = self.strider.shape()[axis] - pos[axis];
+        let end = start + remains * stride + 1;
 
-        // whenever you wanna make a IterMut, the builtin functions like split_at_mut / chunks_mut are your friend
-        let iter = buf.chunks_mut(stride).take(count).map(|chunk| {
-            let (n, _) = chunk.split_first_mut().unwrap();
-            n
-        });
+        let iter = self.buf.iter_range_mut(start, end, stride);
         Ok(iter)
     }
 
@@ -228,26 +200,18 @@ impl<'a> CpuTensor<'a> {
             return Err((ErrorKind::TensorError, "not contiguous").into());
         }
 
-        let buf = match self.buf {
-            Cow::Owned(ref mut buf) => buf,
-            _ => unreachable!(),
-        };
-
         // on a contiguous tensor, if we move one position according to the axis, the step length must equals the stride
-        let buf = &mut buf[self.strider.at(&pos)?..];
+        let start = self.strider.at(&pos)?;
+        let remains = self.strider.shape()[axis] - pos[axis] - 1;
         let stride = self.strider.strides()[axis];
-        let count = self.strider.shape()[axis] - pos[axis];
+        let end = start + remains * stride + 1;
 
-        // whenever you wanna make a IterMut, the builtin functions like split_at_mut / chunks_mut are your friend
-        let iter = buf.par_chunks_mut(stride).take(count).map(|chunk| {
-            let (n, _) = chunk.split_first_mut().unwrap();
-            n
-        });
+        let iter = self.buf.par_iter_range_mut(start, end, stride);
         Ok(iter)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &f32> {
-        self.strider.iter().map(|i| &self.buf[i])
+    pub fn iter(&self) -> impl Iterator<Item = f32> + '_ {
+        self.strider.iter().map(|i| self.buf.at_unchecked(i))
     }
 
     pub fn par_iter(&self) -> Result<impl IndexedParallelIterator<Item = &f32>> {
@@ -265,7 +229,7 @@ impl<'a> CpuTensor<'a> {
         if !self.is_contiguous() {
             return Err((ErrorKind::TensorError, "not contiguous").into());
         }
-        Ok(self.buf.to_mut().iter_mut())
+        Ok(self.buf.iter_mut())
     }
 
     pub fn par_iter_mut(&mut self) -> Result<impl IndexedParallelIterator<Item = &mut f32>> {
@@ -275,7 +239,7 @@ impl<'a> CpuTensor<'a> {
         if !self.is_contiguous() {
             return Err((ErrorKind::TensorError, "not contiguous").into());
         }
-        Ok(self.buf.to_mut().par_iter_mut())
+        Ok(self.buf.par_iter_mut())
     }
 
     pub fn is_contiguous(&self) -> bool {
@@ -288,7 +252,7 @@ impl<'a> CpuTensor<'a> {
 
     // only used on specialized performance critical cases
     pub fn buf(&self) -> &[f32] {
-        &self.buf
+        self.buf.buf()
     }
 
     // only used on specialized performance critical cases
@@ -296,26 +260,7 @@ impl<'a> CpuTensor<'a> {
         if !self.is_owned() {
             return Err((ErrorKind::TensorError, "not owned").into());
         }
-        Ok(self.buf.to_mut())
-    }
-}
-
-// a enum dispatcher seems 3 times faster than a trait object on the benchmarks
-pub enum CpuTensorAxisIter<'a, T> {
-    Slice(slice::Iter<'a, T>),
-    StepBy(std::iter::StepBy<std::slice::Iter<'a, T>>),
-    Boxed(Box<dyn Iterator<Item = &'a T> + 'a>),
-}
-
-impl<'a, T> Iterator for CpuTensorAxisIter<'a, T> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            CpuTensorAxisIter::Slice(iter) => iter.next(),
-            CpuTensorAxisIter::StepBy(iter) => iter.next(),
-            CpuTensorAxisIter::Boxed(iter) => iter.next(),
-        }
+        Ok(self.buf.buf_mut())
     }
 }
 
@@ -330,7 +275,7 @@ mod tests {
 
         let tr = t.view(&[2, 3])?;
         assert_eq!(
-            tr.iter().cloned().collect::<Vec<f32>>(),
+            tr.iter().collect::<Vec<f32>>(),
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
         Ok(())
@@ -369,7 +314,6 @@ mod tests {
             let r = tt
                 .tensor
                 .iter_axis(&tt.input.0, tt.input.1)?
-                .cloned()
                 .collect::<Vec<_>>();
             assert_eq!(r, tt.want);
         }
@@ -431,7 +375,6 @@ mod tests {
             let r = tt
                 .tensor
                 .iter_axis(&tt.input.0, tt.input.1)?
-                .cloned()
                 .collect::<Vec<_>>();
             assert_eq!(r, tt.want);
         }
@@ -482,7 +425,6 @@ mod tests {
             let r = tt
                 .tensor
                 .iter_axis(&tt.input.0, tt.input.1)?
-                .cloned()
                 .collect::<Vec<_>>();
             assert_eq!(r, tt.want);
         }
